@@ -383,6 +383,13 @@ Resources:
             Path: /billing/status
             Method: GET
 
+        BillingPortal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HayderApi
+            Path: /billing/portal
+            Method: POST
+
   HayderAuthFunction:
     Type: AWS::Serverless::Function
     Properties:

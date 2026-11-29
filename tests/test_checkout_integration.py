@@ -766,5 +766,215 @@ Promise.all([runPricingTests(), runVoiceLoginPreservationTests()])
         self.assertIn("CHECKOUT_FLOW_OK", proc.stdout)
 
 
+class _FakeJsonHttpResponse:
+    def __init__(self, status_code, payload):
+        self._status_code = status_code
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def getcode(self):
+        return self._status_code
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class BillingPortalAndFounderSafeguardTests(unittest.TestCase):
+    """Focused tests for Hayder -> Xorwia Billing Portal delegation and founder checkout protection."""
+
+    def test_founder_blocked_from_paid_checkout_locally_and_on_upstream_409(self):
+        founder_sub = "169212c4-b0c1-705f-0d61-0314d94dc041"
+        token = _make_fake_jwt(sub=founder_sub, email="xorwiastudio@gmail.com")
+        event = _make_checkout_event(
+            method="POST",
+            path="/billing/checkout",
+            sub=founder_sub,
+            email="xorwiastudio@gmail.com",
+            token=token,
+            body={"billingInterval": "monthly"},
+        )
+
+        # 1. Local FOUNDER_NATIVE_SUB protection blocks before contacting Xorwia
+        with patch.dict(
+            os.environ,
+            {
+                "FOUNDER_NATIVE_SUB": founder_sub,
+                "FOUNDER_NATIVE_EMAIL": "xorwiastudio@gmail.com",
+            },
+        ), patch.object(app.urllib.request, "urlopen") as mock_open:
+            res = app.lambda_handler(event, None)
+        self.assertEqual(res["statusCode"], 409)
+        body = json.loads(res["body"])
+        self.assertEqual(body["code"], "FOUNDER_ENTITLEMENT_PROTECTED")
+        mock_open.assert_not_called()
+
+        # 2. Upstream Xorwia 409 propagates as 409 (not 502) even if FOUNDER_NATIVE_SUB is unset
+        http_409 = HTTPError(
+            url="https://xorwia.com/api/create-checkout-session",
+            code=409,
+            msg="Conflict",
+            hdrs={},
+            fp=io.BytesIO(b'{"error":"founder protected","code":"FOUNDER_ENTITLEMENT_PROTECTED"}'),
+        )
+        with patch.dict(os.environ, {"FOUNDER_NATIVE_SUB": "", "XORWIA_BILLING_BASE_URL": "https://xorwia.com"}), \
+             patch.object(app.urllib.request, "urlopen", side_effect=http_409):
+            res2 = app.lambda_handler(event, None)
+        self.assertEqual(res2["statusCode"], 409)
+        self.assertEqual(json.loads(res2["body"])["code"], "FOUNDER_ENTITLEMENT_PROTECTED")
+
+    def test_founder_blocked_from_billing_portal_locally(self):
+        founder_sub = "169212c4-b0c1-705f-0d61-0314d94dc041"
+        token = _make_fake_jwt(sub=founder_sub, email="xorwiastudio@gmail.com")
+        event = _make_checkout_event(
+            method="POST",
+            path="/billing/portal",
+            sub=founder_sub,
+            email="xorwiastudio@gmail.com",
+            token=token,
+            body={},
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "FOUNDER_NATIVE_SUB": founder_sub,
+                "FOUNDER_NATIVE_EMAIL": "xorwiastudio@gmail.com",
+            },
+        ), patch.object(app.urllib.request, "urlopen") as mock_open:
+            res = app.lambda_handler(event, None)
+        self.assertEqual(res["statusCode"], 409)
+        self.assertEqual(json.loads(res["body"])["code"], "FOUNDER_ENTITLEMENT_PROTECTED")
+        mock_open.assert_not_called()
+
+    def test_billing_portal_delegates_with_verified_token_and_ignores_spoofed_body(self):
+        user_sub = "paid-user-sub-777"
+        token = _make_fake_jwt(sub=user_sub, email="customer@example.com")
+        event = _make_checkout_event(
+            method="POST",
+            path="/billing/portal",
+            sub=user_sub,
+            email="customer@example.com",
+            token=token,
+            domain_name="xorwia.com",
+            body={
+                "customer_id": "cus_victim_999",
+                "external_user_id": "hayder:victim",
+                "returnUrl": "https://evil.example.com/steal",
+            },
+        )
+
+        captured = {}
+
+        def fake_urlopen(req, timeout=10):
+            captured["url"] = req.full_url
+            captured["auth"] = req.get_header("Authorization")
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            return _FakeJsonHttpResponse(
+                200,
+                {
+                    "id": "bps_live_123",
+                    "url": "https://billing.stripe.com/p/session/live_123",
+                },
+            )
+
+        with patch.dict(
+            os.environ,
+            {
+                "FOUNDER_NATIVE_SUB": "169212c4-b0c1-705f-0d61-0314d94dc041",
+                "XORWIA_BILLING_BASE_URL": "https://xorwia.com",
+                "HAYDER_PUBLIC_BASE_URL": "https://xorwia.com/hayder",
+            },
+        ), patch.object(app.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = app.lambda_handler(event, None)
+
+        self.assertEqual(res["statusCode"], 200)
+        self.assertEqual(res["headers"].get("cache-control"), "no-store")
+        body = json.loads(res["body"])
+        self.assertEqual(body["id"], "bps_live_123")
+        self.assertEqual(body["url"], "https://billing.stripe.com/p/session/live_123")
+        self.assertEqual(body["product"], "HAYDER_PRO")
+        self.assertEqual(captured["url"], "https://xorwia.com/api/billing/portal")
+        self.assertEqual(captured["auth"], f"Bearer {token}")
+        self.assertEqual(
+            captured["payload"],
+            {
+                "product": "HAYDER_PRO",
+                "returnUrl": "https://xorwia.com/hayder/voice",
+            },
+        )
+
+    def test_billing_portal_rejects_mismatched_jwt_and_invalid_portal_urls(self):
+        # Mismatched bearer sub -> 401
+        wrong_token = _make_fake_jwt(sub="other-user-sub")
+        event = _make_checkout_event(
+            method="POST",
+            path="/billing/portal",
+            sub="caller-sub",
+            token=wrong_token,
+            body={},
+        )
+        res = app.lambda_handler(event, None)
+        self.assertEqual(res["statusCode"], 401)
+
+        # Non-Stripe portal URL returned upstream -> 502
+        valid_token = _make_fake_jwt(sub="caller-sub")
+        event2 = _make_checkout_event(
+            method="POST",
+            path="/billing/portal",
+            sub="caller-sub",
+            token=valid_token,
+            body={},
+        )
+        for bad_url in (
+            "https://evil.example.com/p/session/1",
+            "https://checkout.stripe.com/c/pay/cs_1",
+            "http://billing.stripe.com/p/session/1",
+            "https://billing.stripe.com@evil.com/p/session/1",
+        ):
+            with self.subTest(bad_url=bad_url), \
+                 patch.dict(os.environ, {"FOUNDER_NATIVE_SUB": "", "XORWIA_BILLING_BASE_URL": "https://xorwia.com"}), \
+                 patch.object(
+                     app.urllib.request,
+                     "urlopen",
+                     return_value=_FakeJsonHttpResponse(200, {"id": "bps_1", "url": bad_url}),
+                 ):
+                bad_res = app.lambda_handler(event2, None)
+            self.assertEqual(bad_res["statusCode"], 502)
+
+    def test_billing_portal_propagates_upstream_404_and_template_protects_route_with_jwt(self):
+        token = _make_fake_jwt(sub="user-no-stripe")
+        event = _make_checkout_event(
+            method="POST",
+            path="/billing/portal",
+            sub="user-no-stripe",
+            token=token,
+            body={},
+        )
+        http_404 = HTTPError(
+            url="https://xorwia.com/api/billing/portal",
+            code=404,
+            msg="Not Found",
+            hdrs={},
+            fp=io.BytesIO(b'{"error":"No Stripe billing customer found","code":"BILLING_CUSTOMER_NOT_FOUND"}'),
+        )
+        with patch.dict(os.environ, {"FOUNDER_NATIVE_SUB": "", "XORWIA_BILLING_BASE_URL": "https://xorwia.com"}), \
+             patch.object(app.urllib.request, "urlopen", side_effect=http_404):
+            res = app.lambda_handler(event, None)
+        self.assertEqual(res["statusCode"], 404)
+
+        # template.yaml defines POST /billing/portal on HayderCoreFunction with default JWT authorizer
+        template_text = (ROOT / "template.yaml").read_text(encoding="utf-8")
+        self.assertIn("BillingPortal:", template_text)
+        portal_block = template_text.split("BillingPortal:", 1)[1].split("HayderAuthFunction:", 1)[0]
+        self.assertIn("Path: /billing/portal", portal_block)
+        self.assertIn("Method: POST", portal_block)
+        self.assertNotIn("Authorizer: NONE", portal_block)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -429,6 +429,45 @@ def is_valid_stripe_checkout_url(url):
     return True
 
 
+def is_valid_stripe_portal_url(url):
+    """
+    Validate that the returned Stripe Billing Portal URL is strictly an HTTPS
+    billing.stripe.com URL with no userinfo, port tricks, or control chars.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return False
+    trimmed = url.strip()
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in trimmed):
+        return False
+    try:
+        parsed = urlparse(trimmed)
+        port = parsed.port
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    if parsed.hostname != "billing.stripe.com":
+        return False
+    if parsed.netloc.lower() not in ("billing.stripe.com", "billing.stripe.com:443"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port not in (None, 443):
+        return False
+    if not parsed.path or not parsed.path.startswith("/") or len(parsed.path) < 2:
+        return False
+    return True
+
+
+def is_founder_cognito_sub(cognito_sub):
+    founder_sub = (os.environ.get("FOUNDER_NATIVE_SUB") or "").strip()
+    return bool(
+        founder_sub
+        and isinstance(cognito_sub, str)
+        and cognito_sub.strip() == founder_sub
+    )
+
+
 def is_safe_upstream_billing_url(url):
     """
     Ensure Xorwia billing base/endpoint URL uses HTTPS (or HTTP only for localhost/127.0.0.1)
@@ -639,6 +678,23 @@ class XorwiaBillingClient:
             return f"{self.base_url}/create-checkout-session"
         return f"{self.base_url}/api/create-checkout-session"
 
+    def _portal_endpoint_url(self):
+        if self.base_url.endswith("/api/billing/portal"):
+            return self.base_url
+        if self.base_url.endswith("/api/billing/entitlement"):
+            return (
+                self.base_url[: -len("/billing/entitlement")]
+                + "/billing/portal"
+            )
+        if self.base_url.endswith("/api/create-checkout-session"):
+            return (
+                self.base_url[: -len("/create-checkout-session")]
+                + "/billing/portal"
+            )
+        if self.base_url.endswith("/api"):
+            return f"{self.base_url}/billing/portal"
+        return f"{self.base_url}/api/billing/portal"
+
     def create_checkout_session(
         self,
         cognito_bearer_token,
@@ -741,6 +797,11 @@ class XorwiaBillingClient:
                     401,
                     "Session authentication failed. Please sign in again.",
                 )
+            if exc.code == 409:
+                raise XorwiaCheckoutError(
+                    409,
+                    "This account already has permanent complimentary Hayder Pro access.",
+                )
             if exc.code == 400:
                 raise XorwiaCheckoutError(
                     400,
@@ -757,6 +818,124 @@ class XorwiaBillingClient:
             raise XorwiaCheckoutError(
                 502,
                 "Checkout service is temporarily unavailable. Please try again.",
+            )
+
+    def create_billing_portal_session(
+        self,
+        cognito_bearer_token,
+        return_url,
+    ):
+        if not cognito_bearer_token or not isinstance(cognito_bearer_token, str):
+            raise XorwiaCheckoutError(
+                401,
+                "Valid Cognito bearer token is required.",
+            )
+
+        if not self.base_url:
+            print("[XORWIA BILLING CLIENT] XORWIA_BILLING_BASE_URL not configured")
+            raise XorwiaCheckoutError(
+                503,
+                "Billing portal service is not configured.",
+            )
+
+        endpoint_url = self._portal_endpoint_url()
+        if not is_safe_upstream_billing_url(endpoint_url):
+            print("[XORWIA BILLING CLIENT] Invalid XORWIA_BILLING_BASE_URL scheme")
+            raise XorwiaCheckoutError(
+                503,
+                "Billing portal service is not configured.",
+            )
+
+        payload = {
+            "product": HAYDER_PRO_PRODUCT,
+            "returnUrl": return_url,
+        }
+        body_bytes = json.dumps(payload).encode("utf-8")
+
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {cognito_bearer_token}",
+            "User-Agent": "Hayder-Core/1.0",
+        }
+
+        req = urllib.request.Request(
+            endpoint_url,
+            data=body_bytes,
+            headers=headers,
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                status_code = resp.getcode()
+                raw_body = resp.read().decode("utf-8")
+                try:
+                    data = json.loads(raw_body)
+                except Exception:
+                    data = {}
+
+            if status_code != 200 or not isinstance(data, dict):
+                raise XorwiaCheckoutError(
+                    502,
+                    "Billing portal service returned an unexpected response.",
+                )
+
+            session_id = data.get("id")
+            portal_url = data.get("url")
+
+            if (
+                not isinstance(session_id, str)
+                or not session_id.strip()
+                or not is_valid_stripe_portal_url(portal_url)
+            ):
+                print("[XORWIA PORTAL] Rejected invalid or non-Stripe portal URL")
+                raise XorwiaCheckoutError(
+                    502,
+                    "Billing portal service returned an invalid portal URL.",
+                )
+
+            return {
+                "id": session_id.strip(),
+                "url": portal_url.strip(),
+                "product": HAYDER_PRO_PRODUCT,
+            }
+
+        except XorwiaCheckoutError:
+            raise
+
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise XorwiaCheckoutError(
+                    401,
+                    "Session authentication failed. Please sign in again.",
+                )
+            if exc.code == 404:
+                raise XorwiaCheckoutError(
+                    404,
+                    "No Stripe billing account found for this user.",
+                )
+            if exc.code == 409:
+                raise XorwiaCheckoutError(
+                    409,
+                    "This account has complimentary Hayder Pro access and does not use Stripe billing.",
+                )
+            if exc.code == 400:
+                raise XorwiaCheckoutError(
+                    400,
+                    "Unable to open billing portal for this request.",
+                )
+            print(f"[XORWIA PORTAL HTTP ERROR] status={exc.code}")
+            raise XorwiaCheckoutError(
+                502,
+                "Billing portal service is temporarily unavailable. Please try again.",
+            )
+
+        except Exception as exc:
+            print(f"[XORWIA PORTAL CLIENT ERROR] {type(exc).__name__}")
+            raise XorwiaCheckoutError(
+                502,
+                "Billing portal service is temporarily unavailable. Please try again.",
             )
 
     def check_entitlement(
@@ -857,6 +1036,16 @@ def create_billing_checkout(event, client=None):
             headers={"cache-control": "no-store"},
         )
 
+    if is_founder_cognito_sub(cognito_sub):
+        return response(
+            409,
+            {
+                "error": "This account already has permanent complimentary Hayder Pro access.",
+                "code": "FOUNDER_ENTITLEMENT_PROTECTED",
+            },
+            headers={"cache-control": "no-store"},
+        )
+
     try:
         payload = get_body(event)
     except json.JSONDecodeError:
@@ -910,15 +1099,86 @@ def create_billing_checkout(event, client=None):
             headers={"cache-control": "no-store"},
         )
     except XorwiaCheckoutError as exc:
+        err_body = {"error": exc.public_message}
+        if exc.status_code == 409:
+            err_body["code"] = "FOUNDER_ENTITLEMENT_PROTECTED"
         return response(
             exc.status_code,
-            {"error": exc.public_message},
+            err_body,
             headers={"cache-control": "no-store"},
         )
     except Exception:
         return response(
             502,
             {"error": "Checkout service is temporarily unavailable. Please try again."},
+            headers={"cache-control": "no-store"},
+        )
+
+
+def create_billing_portal(event, client=None):
+    """
+    Create a Stripe Billing Portal session via Xorwia server-to-server.
+    Requires verified Cognito login, ignores browser-supplied customer IDs / user IDs /
+    return URLs, blocks founder permanent-free accounts, and validates the returned
+    Stripe billing.stripe.com URL before responding.
+    """
+    cognito_sub = get_cognito_sub(event)
+    external_user_id = get_external_user_id(event)
+    if not cognito_sub or not external_user_id:
+        return response(
+            401,
+            {"error": "Authenticated user not found"},
+            headers={"cache-control": "no-store"},
+        )
+
+    bearer_token = extract_bearer_token(event)
+    if not bearer_token or not verify_bearer_matches_cognito_sub(
+        bearer_token,
+        cognito_sub,
+    ):
+        return response(
+            401,
+            {"error": "Valid Cognito bearer token is required"},
+            headers={"cache-control": "no-store"},
+        )
+
+    if is_founder_cognito_sub(cognito_sub):
+        return response(
+            409,
+            {
+                "error": "This account has complimentary Hayder Pro access and does not use Stripe billing.",
+                "code": "FOUNDER_ENTITLEMENT_PROTECTED",
+            },
+            headers={"cache-control": "no-store"},
+        )
+
+    try:
+        origin = get_checkout_return_origin(event)
+        return_url = f"{origin}/voice"
+
+        billing_client = client or XorwiaBillingClient()
+        session = billing_client.create_billing_portal_session(
+            cognito_bearer_token=bearer_token,
+            return_url=return_url,
+        )
+        return response(
+            200,
+            session,
+            headers={"cache-control": "no-store"},
+        )
+    except XorwiaCheckoutError as exc:
+        err_body = {"error": exc.public_message}
+        if exc.status_code == 409:
+            err_body["code"] = "FOUNDER_ENTITLEMENT_PROTECTED"
+        return response(
+            exc.status_code,
+            err_body,
+            headers={"cache-control": "no-store"},
+        )
+    except Exception:
+        return response(
+            502,
+            {"error": "Billing portal service is temporarily unavailable. Please try again."},
             headers={"cache-control": "no-store"},
         )
 
@@ -5329,6 +5589,14 @@ def lambda_handler(
         and path == "/billing/status"
     ):
         return billing_status(event)
+
+    # BILLING PORTAL (Stripe Customer Portal via Xorwia server-to-server)
+
+    if (
+        method == "POST"
+        and path == "/billing/portal"
+    ):
+        return create_billing_portal(event)
 
     # GOOGLE CONNECT
 
