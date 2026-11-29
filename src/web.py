@@ -2664,7 +2664,7 @@ def render_page(path, base_path=""):
     """
     normalized_base = normalize_base_path(base_path)
     normalized_path = path.rstrip("/") if path != "/" else "/"
-    if normalized_path == "/" and normalized_base:
+    if normalized_path in ("", "/") and normalized_base:
         renderer = render_home_page
     else:
         renderer = ROUTES.get(path) or ROUTES.get(normalized_path)

@@ -2088,21 +2088,48 @@ def lambda_handler(event, context):
     Main entrypoint for public web pages and voice assistant.
     Dispatches by rawPath (both direct and API Gateway base-path-stripped):
       /voice, /hayder/voice -> render_voice_page()
-      /, /hayder, /features, /hayder/features, etc. -> web.render_page()
+      "", /, /hayder, /hayder/, /features, /hayder/features, etc. -> web.render_page()
     """
     base_path = web.resolve_base_path(event)
     path = ""
+    method = ""
+    has_http_request = False
     if isinstance(event, dict):
+        request_ctx = event.get("requestContext") or {}
+        http_ctx = request_ctx.get("http") if isinstance(request_ctx, dict) else None
+        if isinstance(http_ctx, dict):
+            method = str(http_ctx.get("method") or "").strip().upper()
+            has_http_request = True
+        elif event.get("httpMethod"):
+            method = str(event.get("httpMethod") or "").strip().upper()
+            has_http_request = True
+
+        if "rawPath" in event or "path" in event or event.get("routeKey") == "$default":
+            has_http_request = True
+
         path = (
             event.get("rawPath")
-            or (event.get("requestContext") or {}).get("http", {}).get("path")
+            or (http_ctx.get("path") if isinstance(http_ctx, dict) else None)
             or event.get("path")
             or ""
         )
 
+    # $default catches unmatched HTTP methods; reject non-GET requests safely
+    if method and method != "GET":
+        return {
+            "statusCode": 404,
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({"message": "Not Found"}),
+        }
+
     # Clean query strings if present
     if "?" in path:
         path = path.split("?", 1)[0]
+
+    # Under API Gateway HTTP API custom-domain mapping (ApiMappingKey="hayder"),
+    # exact GET /hayder strips to empty path "" and routes to $default.
+    if not path and has_http_request:
+        return web.render_page("/", base_path=base_path)
 
     # If path is specified and not the dedicated voice page, dispatch to web module
     if path and path not in ("/voice", "/voice/", "/hayder/voice", "/hayder/voice/"):

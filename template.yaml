@@ -433,6 +433,17 @@ Resources:
 
       Events:
 
+        # Catches exact GET /hayder under custom-domain ApiMappingKey="hayder",
+        # where API Gateway HTTP API strips the key to an empty path "" that does
+        # not match GET /. Explicit routes on HayderCoreFunction/HayderAuthFunction
+        # still take precedence with their configured authorizers.
+        HayderDefaultRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HayderApi
+            Auth:
+              Authorizer: NONE
+
         HayderRootPage:
           Type: HttpApi
           Properties:

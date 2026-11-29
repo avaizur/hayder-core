@@ -552,6 +552,67 @@ run().then(() => console.log("SUBPATH_JS_OK")).catch((e) => {{ console.error(e);
         # HAYDER_PUBLIC_BASE_URL wired to both HayderCoreFunction and HayderVoiceFunction
         self.assertEqual(template_text.count("HAYDER_PUBLIC_BASE_URL: !Ref HayderPublicBaseUrl"), 2)
 
+        # $default HttpApi route on HayderVoiceFunction (no Path/Method, Authorizer: NONE)
+        # catches exact GET /hayder when ApiMappingKey="hayder" strips to empty path ""
+        self.assertIn("HayderDefaultRoute:", template_text)
+        default_block = template_text.split("HayderDefaultRoute:", 1)[1].split("HayderRootPage:", 1)[0]
+        self.assertIn("Type: HttpApi", default_block)
+        self.assertIn("ApiId: !Ref HayderApi", default_block)
+        self.assertIn("Authorizer: NONE", default_block)
+        self.assertNotIn("Path:", default_block)
+        self.assertNotIn("Method:", default_block)
+
+    def test_exact_hayder_and_trailing_slash_under_default_route(self):
+        # Under ApiMappingKey="hayder":
+        #   GET /hayder  -> stripped path "" -> hits $default (rawPath may be "" or "/hayder")
+        #   GET /hayder/ -> stripped path "/" -> hits GET / (rawPath may be "/" or "/hayder/")
+        for domain in ("xorwia.com", "www.xorwia.com"):
+            for raw_path, route_key in (
+                ("", "$default"),
+                ("/hayder", "$default"),
+                ("/", "GET /"),
+                ("/hayder/", "GET /"),
+            ):
+                with self.subTest(domain=domain, raw_path=raw_path, route_key=route_key):
+                    ev = _xorwia_event(raw_path, method="GET", domain=domain)
+                    ev["routeKey"] = route_key
+                    ev["requestContext"]["http"]["path"] = raw_path
+                    res = voice.lambda_handler(ev, {})
+                    self.assertEqual(res["statusCode"], 200)
+                    html = res["body"]
+                    self.assertIn("Your day, prepared.", html)
+                    self.assertIn('href="/hayder/voice"', html)
+                    self.assertIn('href="/hayder/pricing"', html)
+                    self.assertNotIn('href="/hayder/hayder', html)
+                    self.assertNotIn('href="/voice"', html)
+
+    def test_default_route_rejects_non_get_and_unknown_paths_safely(self):
+        # Non-GET requests falling through to $default must not render HTML or voice UI
+        for method in ("POST", "PUT", "DELETE"):
+            for raw_path in ("", "/hayder", "/unknown"):
+                with self.subTest(method=method, raw_path=raw_path):
+                    ev = _xorwia_event(raw_path, method=method, domain="xorwia.com")
+                    ev["routeKey"] = "$default"
+                    res = voice.lambda_handler(ev, {})
+                    self.assertEqual(res["statusCode"], 404)
+                    self.assertEqual(res["headers"]["content-type"], "application/json")
+                    self.assertEqual(json.loads(res["body"]), {"message": "Not Found"})
+
+        # Direct execute-api empty rawPath via $default still returns 404 (not voice page)
+        exec_host = "is9bdp47z3.execute-api.eu-west-2.amazonaws.com"
+        with patch.dict(os.environ, {"HAYDER_PUBLIC_BASE_URL": "https://xorwia.com/hayder"}):
+            ev = _xorwia_event("", method="GET", domain=exec_host)
+            ev["routeKey"] = "$default"
+            res = voice.lambda_handler(ev, {})
+            self.assertEqual(res["statusCode"], 404)
+            self.assertIn("Page not found", res["body"])
+
+        # Unknown GET subpath under xorwia.com/hayder still returns 404
+        ev_unknown = _xorwia_event("/does-not-exist", method="GET", domain="xorwia.com")
+        ev_unknown["routeKey"] = "$default"
+        res_unknown = voice.lambda_handler(ev_unknown, {})
+        self.assertEqual(res_unknown["statusCode"], 404)
+
     def test_direct_execute_api_host_stays_unprefixed_even_when_public_base_url_is_set(self):
         exec_host = "is9bdp47z3.execute-api.eu-west-2.amazonaws.com"
         with patch.dict(os.environ, {"HAYDER_PUBLIC_BASE_URL": "https://xorwia.com/hayder"}):
