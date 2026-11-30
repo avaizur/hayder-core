@@ -6,7 +6,7 @@ Implements clean, minimal, Google-like public pages for Hayder by Xorwia:
 - /hayder/features (Phase 1 capabilities)
 - /hayder/how-it-works (6-step architecture & workflow)
 - /hayder/security (Google OAuth, approval-before-action, privacy)
-- /hayder/pricing (Hayder Pro £9.99/mo or £99/yr, proposed)
+- /hayder/pricing (Hayder Pro £9.99/mo or £99/yr)
 - /hayder/about (Xorwia product, reduce busywork, user control)
 - /hayder/support (hayder@xorwia.com, 5 common help areas)
 - /privacy (Shared Xorwia privacy policy)
@@ -1802,7 +1802,7 @@ def render_pricing_page(base_path=""):
 
       <!-- Hayder Pro Tier (Single Phase 1 Plan) -->
       <div class="pricing-card">
-        <div class="pricing-badge">Phase 1 &middot; Proposed Pricing</div>
+        <div class="pricing-badge">Phase 1 &middot; Hayder Pro</div>
         <h2 style="font-size: 24px; font-weight: 700; color: var(--text-primary);">Hayder Pro</h2>
         <p style="font-size: 15px; color: var(--text-secondary); margin-top: 4px;">
           For founders, leaders, and operators who need complete daily control over communications.
@@ -1811,7 +1811,7 @@ def render_pricing_page(base_path=""):
         <div class="grid-2" style="gap: 16px; margin: 24px 0 12px;">
           <div style="border: 1px solid var(--border-subtle); border-radius: 12px; padding: 20px; background: var(--bg-surface); display: flex; flex-direction: column; justify-content: space-between; gap: 14px;">
             <div>
-              <div style="font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-tertiary);">Monthly (Proposed)</div>
+              <div style="font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-tertiary);">Monthly</div>
               <div class="pricing-price" style="font-size: 34px; margin: 8px 0 2px;">
                 &pound;9.99 <span class="pricing-interval">/ month</span>
               </div>
@@ -1831,7 +1831,7 @@ def render_pricing_page(base_path=""):
 
           <div style="border: 2px solid var(--hayder-blue); border-radius: 12px; padding: 20px; background: #ffffff; display: flex; flex-direction: column; justify-content: space-between; gap: 14px;">
             <div>
-              <div style="font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--hayder-blue);">Annual (Proposed) &middot; Save 17%</div>
+              <div style="font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--hayder-blue);">Annual &middot; Save 17%</div>
               <div class="pricing-price" style="font-size: 34px; margin: 8px 0 2px;">
                 &pound;99 <span class="pricing-interval">/ year</span>
               </div>
@@ -2373,7 +2373,7 @@ def render_terms_page(base_path=""):
     <div class="card" style="margin-bottom: 24px;">
       <h2 class="card-title">3. Subscriptions &amp; Payments</h2>
       <p style="margin-bottom: 12px;">
-        <strong>Hayder Pro:</strong> Proposed pricing at &pound;9.99 per month (or optional &pound;99 per year).
+        <strong>Hayder Pro:</strong> &pound;9.99 per month (or optional &pound;99 per year).
       </p>
       <p style="margin-bottom: 12px;">
         <strong>Account Connection:</strong> Connecting your Google account via OAuth provides access to Hayder operational capabilities for your account.

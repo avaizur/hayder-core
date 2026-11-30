@@ -397,7 +397,14 @@ class CheckoutBackendTests(unittest.TestCase):
         with patch.object(app, "check_hayder_pro", return_value=True) as mock_check:
             res = app.lambda_handler(auth_event, None)
         self.assertEqual(res["statusCode"], 200)
-        self.assertEqual(json.loads(res["body"]), {"entitled": True, "product": "HAYDER_PRO"})
+        self.assertEqual(
+            json.loads(res["body"]),
+            {
+                "entitled": True,
+                "product": "HAYDER_PRO",
+                "manage_billing_available": True,
+            },
+        )
         mock_check.assert_called_once_with("hayder:sub-status-99", client=None)
 
     def test_no_duplicate_stripe_integration_in_hayder_core(self):
@@ -433,7 +440,7 @@ class CheckoutFrontendAndFlowTests(unittest.TestCase):
         html = pricing["body"]
         self.assertIn("&pound;9.99", html)
         self.assertIn("&pound;99", html)
-        self.assertIn("Proposed", html)
+        self.assertNotIn("proposed", html.lower())
         self.assertIn('id="checkoutMonthlyBtn"', html)
         self.assertIn('id="checkoutAnnualBtn"', html)
         self.assertIn('data-billing-interval="monthly"', html)
@@ -604,7 +611,8 @@ async function runVoiceLoginPreservationTests() {{
         "username", "password", "command", "loginStatus", "status",
         "heard", "reply", "core", "reconnectBanner", "reconnectBannerBtn",
         "checkoutNotice", "checkoutNoticeText", "cancelPendingCheckoutBtn",
-        "billingUpgradeBanner"
+        "billingUpgradeBanner", "voiceCheckoutMonthlyBtn",
+        "voiceCheckoutAnnualBtn", "manageBillingButton"
     ];
     for (const id of ids) elements[id] = makeElement(id);
 
@@ -974,6 +982,398 @@ class BillingPortalAndFounderSafeguardTests(unittest.TestCase):
         self.assertIn("Path: /billing/portal", portal_block)
         self.assertIn("Method: POST", portal_block)
         self.assertNotIn("Authorizer: NONE", portal_block)
+
+
+class VoiceBillingStatusAndPortalUITests(unittest.TestCase):
+
+    def test_billing_status_sets_manage_billing_available_flag(self):
+        # 1. Entitled non-founder paying customer -> manage_billing_available=True
+        customer_event = _make_checkout_event(
+            method="GET",
+            path="/billing/status",
+            sub="customer-sub-paid-001",
+            token=_make_fake_jwt(sub="customer-sub-paid-001"),
+        )
+        with patch.dict(os.environ, {"FOUNDER_NATIVE_SUB": "founder-sub-999"}), \
+             patch.object(app, "check_hayder_pro", return_value=True):
+            res = app.lambda_handler(customer_event, None)
+        self.assertEqual(res["statusCode"], 200)
+        body = json.loads(res["body"])
+        self.assertTrue(body["entitled"])
+        self.assertTrue(body["manage_billing_available"])
+
+        # 2. Entitled complimentary founder -> entitled=True, manage_billing_available=False
+        founder_event = _make_checkout_event(
+            method="GET",
+            path="/billing/status",
+            sub="founder-sub-999",
+            token=_make_fake_jwt(sub="founder-sub-999"),
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "FOUNDER_NATIVE_SUB": "founder-sub-999",
+                "FOUNDER_NATIVE_EMAIL": "founder@example.com",
+            },
+        ), patch.object(app, "check_hayder_pro", return_value=True):
+            res_founder = app.lambda_handler(founder_event, None)
+        self.assertEqual(res_founder["statusCode"], 200)
+        body_founder = json.loads(res_founder["body"])
+        self.assertTrue(body_founder["entitled"])
+        self.assertFalse(body_founder["manage_billing_available"])
+
+        # 3. Non-entitled customer -> entitled=False, manage_billing_available=False
+        unpaid_event = _make_checkout_event(
+            method="GET",
+            path="/billing/status",
+            sub="customer-sub-unpaid-002",
+            token=_make_fake_jwt(sub="customer-sub-unpaid-002"),
+        )
+        with patch.dict(os.environ, {"FOUNDER_NATIVE_SUB": "founder-sub-999"}), \
+             patch.object(app, "check_hayder_pro", return_value=False):
+            res_unpaid = app.lambda_handler(unpaid_event, None)
+        self.assertEqual(res_unpaid["statusCode"], 200)
+        body_unpaid = json.loads(res_unpaid["body"])
+        self.assertFalse(body_unpaid["entitled"])
+        self.assertFalse(body_unpaid["manage_billing_available"])
+
+    def test_pricing_terms_and_voice_remove_proposed_wording_and_render_billing_controls(self):
+        pricing = voice.lambda_handler({"rawPath": "/hayder/pricing"}, {})
+        self.assertEqual(pricing["statusCode"], 200)
+        self.assertNotIn("proposed", pricing["body"].lower())
+        self.assertIn("&pound;9.99", pricing["body"])
+        self.assertIn("&pound;99", pricing["body"])
+
+        terms = voice.lambda_handler({"rawPath": "/terms"}, {})
+        self.assertEqual(terms["statusCode"], 200)
+        self.assertNotIn("proposed", terms["body"].lower())
+
+        voice_res = voice.lambda_handler(
+            {
+                "rawPath": "/voice",
+                "requestContext": {"domainName": "xorwia.com"},
+            },
+            {},
+        )
+        self.assertEqual(voice_res["statusCode"], 200)
+        vhtml = voice_res["body"]
+        self.assertNotIn("proposed", vhtml.lower())
+        self.assertIn('id="voiceCheckoutMonthlyBtn"', vhtml)
+        self.assertIn('id="voiceCheckoutAnnualBtn"', vhtml)
+        self.assertIn('id="voiceViewPricingLink"', vhtml)
+        self.assertIn('href="/hayder/pricing"', vhtml)
+        self.assertIn('id="manageBillingButton"', vhtml)
+        self.assertIn("/billing/status", vhtml)
+        self.assertIn("/billing/portal", vhtml)
+
+    def test_voice_post_signin_billing_status_and_portal_in_node(self):
+        node_path = shutil.which("node")
+        if not node_path:
+            self.skipTest("node not installed")
+
+        env_backup = {
+            "COGNITO_DOMAIN": os.environ.get("COGNITO_DOMAIN"),
+            "COGNITO_CLIENT_ID": os.environ.get("COGNITO_CLIENT_ID"),
+        }
+        try:
+            os.environ["COGNITO_DOMAIN"] = "https://hayder-auth.auth.eu-west-2.amazoncognito.com"
+            os.environ["COGNITO_CLIENT_ID"] = "client-id-123"
+            voice_html = voice.lambda_handler(
+                {
+                    "rawPath": "/voice",
+                    "requestContext": {"domainName": "xorwia.com"},
+                },
+                {},
+            )["body"]
+        finally:
+            for k, v in env_backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        voice_script = voice_html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+        voice_script_controlled = voice_script.rsplit("restoreSession();", 1)[0]
+
+        test_js = f"""
+const crypto = require("crypto");
+
+function makeStorage() {{
+    const map = new Map();
+    return {{
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => map.set(k, String(v)),
+        removeItem: (k) => map.delete(k)
+    }};
+}}
+
+function makeElement(id, initialHidden) {{
+    const classes = new Set();
+    if (initialHidden) classes.add("hidden");
+    const listeners = {{}};
+    return {{
+        id,
+        value: "",
+        textContent: "",
+        disabled: false,
+        style: {{}},
+        attrs: {{}},
+        className: "",
+        classList: {{
+            add: (c) => classes.add(c),
+            remove: (c) => classes.delete(c),
+            contains: (c) => classes.has(c)
+        }},
+        setAttribute: function(k, v) {{ this.attrs[k] = v; }},
+        getAttribute: function(k) {{ return this.attrs[k] || null; }},
+        addEventListener: function(evt, fn) {{
+            if (!listeners[evt]) listeners[evt] = [];
+            listeners[evt].push(fn);
+        }},
+        trigger: async function(evt) {{
+            for (const fn of (listeners[evt] || [])) {{
+                await fn();
+            }}
+        }}
+    }};
+}}
+
+function createHarness(initialSearch) {{
+    const sessionStorage = makeStorage();
+    const elements = {{}};
+    const hiddenByDefault = new Set([
+        "assistantCard", "checkoutNotice", "billingUpgradeBanner",
+        "manageBillingButton", "reconnectBanner"
+    ]);
+    const ids = [
+        "loginCard", "assistantCard", "loginButton", "googleSignInButton",
+        "googleButton", "logoutButton", "micButton", "sendButton",
+        "username", "password", "command", "loginStatus", "status",
+        "heard", "reply", "core", "reconnectBanner", "reconnectBannerBtn",
+        "checkoutNotice", "checkoutNoticeText", "cancelPendingCheckoutBtn",
+        "billingUpgradeBanner", "voiceCheckoutMonthlyBtn",
+        "voiceCheckoutAnnualBtn", "manageBillingButton"
+    ];
+    for (const id of ids) elements[id] = makeElement(id, hiddenByDefault.has(id));
+
+    const windowObj = {{
+        crypto: crypto.webcrypto,
+        location: {{
+            origin: "https://xorwia.com",
+            pathname: "/hayder/voice",
+            search: initialSearch || "",
+            href: "https://xorwia.com/hayder/voice" + (initialSearch || "")
+        }},
+        history: {{
+            replaceState: (_s, _t, url) => {{ windowObj.location.pathname = url; windowObj.location.search = ""; }}
+        }},
+        speechSynthesis: {{ cancel: () => {{}}, getVoices: () => [] }}
+    }};
+    const documentObj = {{
+        getElementById: (id) => elements[id] || null,
+        querySelectorAll: () => []
+    }};
+
+    const fetchCalls = [];
+    let fetchHandler = async () => {{ throw new Error("unexpected fetch"); }};
+    const fetchMock = (...args) => {{
+        fetchCalls.push(args);
+        return fetchHandler(...args);
+    }};
+
+    const fn = new Function(
+        "window", "document", "sessionStorage", "fetch", "URL",
+        "URLSearchParams", "TextEncoder", "btoa", "alert",
+        {json.dumps(voice_script_controlled)} +
+        "\\nreturn {{ handleGoogleSignInCallback, refreshBillingStatusUI, openBillingPortal, startBillingCheckout, isValidStripePortalUrl, capturePendingCheckoutFromUrl }};"
+    );
+    const api = fn(
+        windowObj, documentObj, sessionStorage, fetchMock, URL,
+        URLSearchParams, TextEncoder,
+        (s) => Buffer.from(s, "binary").toString("base64"),
+        () => {{}}
+    );
+    return {{ api, elements, sessionStorage, windowObj, fetchCalls, setFetch: (h) => {{ fetchHandler = h; }} }};
+}}
+
+function assert(cond, msg) {{
+    if (!cond) throw new Error("ASSERTION FAILED: " + msg);
+}}
+
+async function runAll() {{
+    // 1. Direct Google sign-in as NON-ENTITLED customer -> checks GET /hayder/billing/status,
+    //    shows upgrade banner (Monthly/Annual/Pricing), hides Manage Billing, Monthly redirects to Stripe Checkout.
+    {{
+        const h = createHarness("?code=auth-code-1&state=state-1");
+        h.sessionStorage.setItem("hayder_oauth_state", "state-1");
+        h.sessionStorage.setItem("hayder_pkce_verifier", "verifier-1");
+        h.setFetch(async (url, opts) => {{
+            if (url.endsWith("/oauth2/token")) {{
+                return {{ ok: true, status: 200, json: async () => ({{ id_token: "jwt-customer", refresh_token: "ref-1", expires_in: 3600 }}) }};
+            }}
+            if (url === "/hayder/billing/status") {{
+                assert(opts.method === "GET", "billing/status must use GET");
+                assert(opts.headers.Authorization === "Bearer jwt-customer", "missing bearer on billing/status");
+                return {{ ok: true, status: 200, json: async () => ({{ entitled: false, product: "HAYDER_PRO", manage_billing_available: false }}) }};
+            }}
+            if (url === "/hayder/billing/checkout") {{
+                assert(JSON.parse(opts.body).billingInterval === "monthly", "expected monthly checkout");
+                return {{ ok: true, status: 200, json: async () => ({{ id: "cs_1", url: "https://checkout.stripe.com/c/pay/cs_1" }}) }};
+            }}
+            throw new Error("Unexpected URL: " + url);
+        }});
+
+        await h.api.handleGoogleSignInCallback();
+        assert(!h.elements.billingUpgradeBanner.classList.contains("hidden"), "Non-entitled user must see upgrade banner immediately");
+        assert(h.elements.manageBillingButton.classList.contains("hidden"), "Non-entitled user must NOT see Manage Billing");
+
+        await h.api.startBillingCheckout("monthly");
+        assert(h.windowObj.location.href === "https://checkout.stripe.com/c/pay/cs_1", "Monthly button must redirect to Stripe Checkout");
+    }}
+
+    // 2. Direct Google sign-in as ENTITLED PAYING customer -> shows Manage Billing,
+    //    clicking it calls POST /hayder/billing/portal and redirects to billing.stripe.com (rejects untrusted URLs).
+    {{
+        const h = createHarness("?code=auth-code-2&state=state-2");
+        h.sessionStorage.setItem("hayder_oauth_state", "state-2");
+        h.sessionStorage.setItem("hayder_pkce_verifier", "verifier-2");
+        let portalReturnUrl = "https://billing.stripe.com/p/session/bps_live_123";
+        h.setFetch(async (url, opts) => {{
+            if (url.endsWith("/oauth2/token")) {{
+                return {{ ok: true, status: 200, json: async () => ({{ id_token: "jwt-paid", refresh_token: "ref-2", expires_in: 3600 }}) }};
+            }}
+            if (url === "/hayder/billing/status") {{
+                return {{ ok: true, status: 200, json: async () => ({{ entitled: true, product: "HAYDER_PRO", manage_billing_available: true }}) }};
+            }}
+            if (url === "/hayder/billing/portal") {{
+                assert(opts.method === "POST", "billing/portal must use POST");
+                assert(opts.headers.Authorization === "Bearer jwt-paid", "missing bearer on billing/portal");
+                return {{ ok: true, status: 200, json: async () => ({{ id: "bps_1", url: portalReturnUrl }}) }};
+            }}
+            throw new Error("Unexpected URL: " + url);
+        }});
+
+        await h.api.handleGoogleSignInCallback();
+        assert(h.elements.billingUpgradeBanner.classList.contains("hidden"), "Paid user must NOT see upgrade banner");
+        assert(!h.elements.manageBillingButton.classList.contains("hidden"), "Paid user must see Manage Billing button");
+
+        // Reject untrusted portal URL first
+        portalReturnUrl = "https://evil.example.com/p/session/phish";
+        const okBad = await h.api.openBillingPortal();
+        assert(okBad === false, "Untrusted portal URL must be rejected");
+        assert(h.windowObj.location.href === "https://xorwia.com/hayder/voice?code=auth-code-2&state=state-2", "Must not navigate to untrusted portal URL");
+
+        // Valid billing.stripe.com URL redirects
+        portalReturnUrl = "https://billing.stripe.com/p/session/bps_live_123";
+        const okGood = await h.api.openBillingPortal();
+        assert(okGood === true, "Valid portal URL should succeed");
+        assert(h.windowObj.location.href === "https://billing.stripe.com/p/session/bps_live_123", "Must redirect to Stripe Billing Portal");
+    }}
+
+    // 3. Direct Google sign-in as COMPLIMENTARY FOUNDER -> retains access, hides upgrade banner AND hides Manage Billing.
+    {{
+        const h = createHarness("?code=auth-code-3&state=state-3");
+        h.sessionStorage.setItem("hayder_oauth_state", "state-3");
+        h.sessionStorage.setItem("hayder_pkce_verifier", "verifier-3");
+        h.setFetch(async (url) => {{
+            if (url.endsWith("/oauth2/token")) {{
+                return {{ ok: true, status: 200, json: async () => ({{ id_token: "jwt-founder", refresh_token: "ref-3", expires_in: 3600 }}) }};
+            }}
+            if (url === "/hayder/billing/status") {{
+                return {{ ok: true, status: 200, json: async () => ({{ entitled: true, product: "HAYDER_PRO", manage_billing_available: false }}) }};
+            }}
+            throw new Error("Unexpected URL: " + url);
+        }});
+
+        await h.api.handleGoogleSignInCallback();
+        assert(!h.elements.assistantCard.classList.contains("hidden"), "Founder must retain assistant access");
+        assert(h.elements.billingUpgradeBanner.classList.contains("hidden"), "Founder must NOT see upgrade banner");
+        assert(h.elements.manageBillingButton.classList.contains("hidden"), "Founder must NOT see Manage Billing button");
+    }}
+
+    // 4. Pending checkout from /hayder/pricing preserved across Google sign-in (skips /billing/status and goes to Stripe Checkout).
+    {{
+        const h = createHarness("?code=auth-code-4&state=state-4");
+        h.sessionStorage.setItem("hayder_pending_checkout_plan", "annual");
+        h.sessionStorage.setItem("hayder_oauth_state", "state-4");
+        h.sessionStorage.setItem("hayder_pkce_verifier", "verifier-4");
+        h.setFetch(async (url, opts) => {{
+            if (url.endsWith("/oauth2/token")) {{
+                return {{ ok: true, status: 200, json: async () => ({{ id_token: "jwt-pending", refresh_token: "ref-4", expires_in: 3600 }}) }};
+            }}
+            if (url === "/hayder/billing/checkout") {{
+                assert(JSON.parse(opts.body).billingInterval === "annual", "expected annual pending checkout");
+                return {{ ok: true, status: 200, json: async () => ({{ id: "cs_ann", url: "https://checkout.stripe.com/c/pay/cs_ann" }}) }};
+            }}
+            throw new Error("Unexpected URL during pending checkout resume: " + url);
+        }});
+
+        await h.api.handleGoogleSignInCallback();
+        assert(h.windowObj.location.href === "https://checkout.stripe.com/c/pay/cs_ann", "Pending checkout redirect must be preserved");
+    }}
+
+    // 5. Safe error handling: 401, 403, 409, and network errors on /billing/status and /billing/portal.
+    {{
+        // 5a. 409 on /billing/portal hides Manage Billing safely
+        const h = createHarness("");
+        h.sessionStorage.setItem("hayder_id_token", "jwt-founder");
+        h.sessionStorage.setItem("hayder_expires_at", String(Date.now() + 3600 * 1000));
+        h.elements.manageBillingButton.classList.remove("hidden");
+        h.setFetch(async (url) => {{
+            if (url === "/hayder/billing/portal") {{
+                return {{ ok: false, status: 409, json: async () => ({{ error: "Complimentary account", code: "FOUNDER_ENTITLEMENT_PROTECTED" }}) }};
+            }}
+            throw new Error("Unexpected URL: " + url);
+        }});
+        const r409 = await h.api.openBillingPortal();
+        assert(r409 === false, "409 portal must return false");
+        assert(h.elements.manageBillingButton.classList.contains("hidden"), "409 must hide Manage Billing");
+
+        // 5b. 403 on /billing/portal shows upgrade banner and hides Manage Billing
+        h.elements.manageBillingButton.classList.remove("hidden");
+        h.setFetch(async () => ({{ ok: false, status: 403, json: async () => ({{ error: "Subscription required" }}) }}));
+        await h.api.openBillingPortal();
+        assert(!h.elements.billingUpgradeBanner.classList.contains("hidden"), "403 portal must show upgrade banner");
+        assert(h.elements.manageBillingButton.classList.contains("hidden"), "403 portal must hide Manage Billing");
+
+        // 5c. 401 on /billing/status with no refresh token clears session and returns to login
+        h.setFetch(async () => ({{ ok: false, status: 401, json: async () => ({{ error: "Unauthorized" }}) }}));
+        await h.api.refreshBillingStatusUI();
+        assert(h.sessionStorage.getItem("hayder_id_token") === null, "401 must clear session");
+        assert(!h.elements.loginCard.classList.contains("hidden"), "401 must show login card");
+
+        // 5d. Network error on /billing/status & /billing/portal fails safely without crashing
+        h.sessionStorage.setItem("hayder_id_token", "jwt-net");
+        h.sessionStorage.setItem("hayder_expires_at", String(Date.now() + 3600 * 1000));
+        h.setFetch(async () => {{ throw new Error("network down"); }});
+        const statusNet = await h.api.refreshBillingStatusUI();
+        assert(statusNet === null, "Network error on billing/status must return null");
+        assert(h.elements.manageBillingButton.classList.contains("hidden"), "Network error must keep Manage Billing hidden");
+        const portalNet = await h.api.openBillingPortal();
+        assert(portalNet === false, "Network error on billing/portal must return false");
+        assert(h.elements.status.textContent.includes("network down"), "Portal network error should surface calmly");
+    }}
+
+    console.log("ALL_VOICE_BILLING_UI_NODE_TESTS_PASSED");
+}}
+
+runAll().catch((err) => {{
+    console.error(err);
+    process.exit(1);
+}});
+"""
+        proc = subprocess.run(
+            [node_path, "-e", test_js],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"Node billing UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("ALL_VOICE_BILLING_UI_NODE_TESTS_PASSED", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -1186,7 +1186,10 @@ def create_billing_portal(event, client=None):
 def billing_status(event, client=None):
     """
     Return the authenticated user's current HAYDER_PRO entitlement status from Xorwia.
+    Includes manage_billing_available so complimentary founder accounts retain access
+    without displaying paid Stripe Billing Portal controls.
     """
+    cognito_sub = get_cognito_sub(event)
     external_user_id = get_external_user_id(event)
     if not external_user_id:
         return response(
@@ -1195,12 +1198,14 @@ def billing_status(event, client=None):
             headers={"cache-control": "no-store"},
         )
 
-    entitled = check_hayder_pro(external_user_id, client=client)
+    entitled = bool(check_hayder_pro(external_user_id, client=client))
+    is_complimentary = bool(entitled and is_founder_cognito_sub(cognito_sub))
     return response(
         200,
         {
-            "entitled": bool(entitled),
+            "entitled": entitled,
             "product": HAYDER_PRO_PRODUCT,
+            "manage_billing_available": bool(entitled and not is_complimentary),
         },
         headers={"cache-control": "no-store"},
     )

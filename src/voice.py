@@ -39,6 +39,7 @@ def render_voice_page(base_path=""):
     cognito_client_id_js = json.dumps(auth_cfg["cognito_client_id"])
     normalized_base = web.normalize_base_path(base_path)
     base_path_js = json.dumps(normalized_base)
+    pricing_href = web.prefixed_path("/pricing", normalized_base)
     html = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -466,9 +467,13 @@ button {
       </span>
     </div>
 
-    <div id="billingUpgradeBanner" class="reconnect-banner hidden" style="background: #eff6ff; border-color: #bfdbfe; color: #1e3a8a;">
-      <span>Hayder Pro subscription is required to use assistant commands.</span>
-      <a href="/hayder/pricing" class="btn btn-primary btn-sm">View Pricing</a>
+    <div id="billingUpgradeBanner" class="reconnect-banner hidden" style="background: #eff6ff; border-color: #bfdbfe; color: #1e3a8a; flex-direction: column; align-items: stretch; gap: 10px;">
+      <div style="font-weight: 600;">Hayder Pro subscription is required to use assistant commands.</div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+        <button id="voiceCheckoutMonthlyBtn" type="button" class="primary" style="width: auto; margin-top: 0; padding: 8px 14px; font-size: 13px;">Choose Monthly &mdash; &pound;9.99/mo</button>
+        <button id="voiceCheckoutAnnualBtn" type="button" class="secondary" style="width: auto; margin-top: 0; padding: 8px 14px; font-size: 13px;">Choose Annual &mdash; &pound;99/yr</button>
+        <a id="voiceViewPricingLink" href="""" + pricing_href + r"""" class="btn btn-secondary btn-sm" style="margin-top: 0;">View Pricing</a>
+      </div>
     </div>
 
     <textarea
@@ -495,6 +500,13 @@ button {
         id="googleButton"
         class="secondary">
       🔗 Connect Google: Gmail read/send + Calendar read
+    </button>
+
+    <button
+        id="manageBillingButton"
+        type="button"
+        class="secondary hidden">
+      Manage Billing
     </button>
 
     <button
@@ -595,6 +607,15 @@ const cancelPendingCheckoutBtn =
 const billingUpgradeBanner =
     document.getElementById("billingUpgradeBanner");
 
+const voiceCheckoutMonthlyBtn =
+    document.getElementById("voiceCheckoutMonthlyBtn");
+
+const voiceCheckoutAnnualBtn =
+    document.getElementById("voiceCheckoutAnnualBtn");
+
+const manageBillingButton =
+    document.getElementById("manageBillingButton");
+
 
 function normalizeCheckoutPlan(value) {
     if (typeof value !== "string") return null;
@@ -622,6 +643,61 @@ function isValidStripeCheckoutUrl(rawUrl) {
         );
     } catch (e) {
         return false;
+    }
+}
+
+
+function isValidStripePortalUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /[\s\\]/.test(trimmed)) return false;
+    try {
+        const parsed = new URL(trimmed);
+        return (
+            parsed.protocol === "https:"
+            && parsed.hostname === "billing.stripe.com"
+            && !parsed.username
+            && !parsed.password
+            && (!parsed.port || parsed.port === "443")
+            && parsed.pathname.length > 1
+        );
+    } catch (e) {
+        return false;
+    }
+}
+
+
+function resetBillingUI() {
+    if (billingUpgradeBanner) {
+        billingUpgradeBanner.classList.add("hidden");
+    }
+    if (manageBillingButton) {
+        manageBillingButton.classList.add("hidden");
+        manageBillingButton.disabled = false;
+    }
+}
+
+
+function applyBillingStatus(data) {
+    if (data && data.entitled === true) {
+        if (billingUpgradeBanner) {
+            billingUpgradeBanner.classList.add("hidden");
+        }
+        if (manageBillingButton) {
+            if (data.manage_billing_available === true) {
+                manageBillingButton.classList.remove("hidden");
+            } else {
+                manageBillingButton.classList.add("hidden");
+            }
+        }
+        return;
+    }
+
+    if (manageBillingButton) {
+        manageBillingButton.classList.add("hidden");
+    }
+    if (billingUpgradeBanner) {
+        billingUpgradeBanner.classList.remove("hidden");
     }
 }
 
@@ -658,8 +734,8 @@ function updateCheckoutNotice() {
     }
     const label =
         plan === "annual"
-            ? "Hayder Pro Annual (£99/year, proposed)"
-            : "Hayder Pro Monthly (£9.99/month, proposed)";
+            ? "Hayder Pro Annual (£99/year)"
+            : "Hayder Pro Monthly (£9.99/month)";
     checkoutNoticeText.textContent =
         "Selected plan: " + label + ". Sign in to continue to secure checkout.";
     checkoutNotice.classList.remove("hidden");
@@ -742,9 +818,49 @@ async function startBillingCheckout(rawPlan) {
             );
         }
 
+        if (response.status === 401) {
+            clearSession();
+            setPendingCheckoutPlan(plan);
+            showLogin();
+            if (loginStatus) {
+                loginStatus.textContent = "Please sign in again to continue to checkout.";
+            }
+            return false;
+        }
+
         const data = await response.json().catch(function() {
             return null;
         });
+
+        if (response.status === 409) {
+            clearPendingCheckoutPlan();
+            if (billingUpgradeBanner) {
+                billingUpgradeBanner.classList.add("hidden");
+            }
+            if (manageBillingButton) {
+                manageBillingButton.classList.add("hidden");
+            }
+            if (statusBox) {
+                statusBox.textContent =
+                    (data && data.error)
+                    || "This account already has complimentary Hayder Pro access.";
+            }
+            setVoiceVisualState("idle");
+            return false;
+        }
+
+        if (response.status === 403) {
+            if (billingUpgradeBanner) {
+                billingUpgradeBanner.classList.remove("hidden");
+            }
+            if (statusBox) {
+                statusBox.textContent =
+                    (data && data.error)
+                    || "Checkout is not available for this account.";
+            }
+            setVoiceVisualState("idle");
+            return false;
+        }
 
         if (!response.ok) {
             throw new Error(
@@ -780,12 +896,246 @@ async function startBillingCheckout(rawPlan) {
 }
 
 
+async function refreshBillingStatusUI() {
+    try {
+        let token = await getValidIdToken();
+
+        let response = await fetch(
+            hayderPath("/billing/status"),
+            {
+                method: "GET",
+                headers: {
+                    "Authorization": "Bearer " + token
+                }
+            }
+        );
+
+        if (response.status === 401) {
+            const refreshed = await refreshSession();
+            if (!refreshed) {
+                clearSession();
+                showLogin();
+                if (loginStatus) {
+                    loginStatus.textContent = "Please sign in again to continue.";
+                }
+                return null;
+            }
+            token = await getValidIdToken();
+            response = await fetch(
+                hayderPath("/billing/status"),
+                {
+                    method: "GET",
+                    headers: {
+                        "Authorization": "Bearer " + token
+                    }
+                }
+            );
+            if (response.status === 401) {
+                clearSession();
+                showLogin();
+                if (loginStatus) {
+                    loginStatus.textContent = "Please sign in again to continue.";
+                }
+                return null;
+            }
+        }
+
+        if (response.status === 403) {
+            applyBillingStatus({ entitled: false, manage_billing_available: false });
+            return null;
+        }
+
+        if (response.status === 409) {
+            applyBillingStatus({ entitled: true, manage_billing_available: false });
+            return null;
+        }
+
+        const data = await response.json().catch(function() {
+            return null;
+        });
+
+        if (!response.ok || !data) {
+            if (manageBillingButton) {
+                manageBillingButton.classList.add("hidden");
+            }
+            return null;
+        }
+
+        applyBillingStatus(data);
+        return data;
+    } catch (error) {
+        const msg = (error && error.message) || "";
+        if (msg.toLowerCase().includes("sign in")) {
+            clearSession();
+            showLogin();
+            if (loginStatus) {
+                loginStatus.textContent = "Please sign in again to continue.";
+            }
+            return null;
+        }
+        if (manageBillingButton) {
+            manageBillingButton.classList.add("hidden");
+        }
+        return null;
+    }
+}
+
+
+async function openBillingPortal() {
+    if (manageBillingButton) {
+        manageBillingButton.disabled = true;
+    }
+    if (statusBox) {
+        statusBox.textContent = "Opening Stripe Billing Portal...";
+    }
+
+    try {
+        let token = await getValidIdToken();
+
+        let response = await fetch(
+            hayderPath("/billing/portal"),
+            {
+                method: "POST",
+                headers: {
+                    "Authorization": "Bearer " + token,
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({})
+            }
+        );
+
+        if (response.status === 401) {
+            const refreshed = await refreshSession();
+            if (!refreshed) {
+                clearSession();
+                showLogin();
+                if (loginStatus) {
+                    loginStatus.textContent = "Please sign in again to manage billing.";
+                }
+                return false;
+            }
+            token = await getValidIdToken();
+            response = await fetch(
+                hayderPath("/billing/portal"),
+                {
+                    method: "POST",
+                    headers: {
+                        "Authorization": "Bearer " + token,
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({})
+                }
+            );
+            if (response.status === 401) {
+                clearSession();
+                showLogin();
+                if (loginStatus) {
+                    loginStatus.textContent = "Please sign in again to manage billing.";
+                }
+                return false;
+            }
+        }
+
+        const data = await response.json().catch(function() {
+            return null;
+        });
+
+        if (response.status === 409) {
+            if (manageBillingButton) {
+                manageBillingButton.classList.add("hidden");
+            }
+            if (statusBox) {
+                statusBox.textContent =
+                    (data && data.error)
+                    || "Complimentary Hayder Pro accounts do not use paid Stripe billing.";
+            }
+            setVoiceVisualState("idle");
+            return false;
+        }
+
+        if (response.status === 403) {
+            applyBillingStatus({ entitled: false, manage_billing_available: false });
+            if (statusBox) {
+                statusBox.textContent =
+                    (data && data.error)
+                    || "Hayder Pro subscription is required to manage billing.";
+            }
+            setVoiceVisualState("idle");
+            return false;
+        }
+
+        if (!response.ok) {
+            throw new Error(
+                (data && data.error)
+                || "Unable to open Stripe Billing Portal."
+            );
+        }
+
+        if (!data || !isValidStripePortalUrl(data.url)) {
+            throw new Error("Invalid billing portal URL returned.");
+        }
+
+        window.location.href = data.url;
+        return true;
+    } catch (error) {
+        const msg = (error && error.message) || "Unable to open Stripe Billing Portal.";
+        if (msg.toLowerCase().includes("sign in")) {
+            clearSession();
+            showLogin();
+            if (loginStatus) {
+                loginStatus.textContent = "Please sign in again to manage billing.";
+            }
+            return false;
+        }
+        if (statusBox) {
+            statusBox.textContent = "Billing portal error: " + msg;
+        }
+        setVoiceVisualState("error");
+        return false;
+    } finally {
+        if (manageBillingButton) {
+            manageBillingButton.disabled = false;
+        }
+    }
+}
+
+
 async function maybeResumePendingCheckout() {
     const plan = getPendingCheckoutPlan();
     if (!plan) {
         return false;
     }
     return await startBillingCheckout(plan);
+}
+
+
+if (voiceCheckoutMonthlyBtn) {
+    voiceCheckoutMonthlyBtn.addEventListener(
+        "click",
+        function() {
+            startBillingCheckout("monthly");
+        }
+    );
+}
+
+
+if (voiceCheckoutAnnualBtn) {
+    voiceCheckoutAnnualBtn.addEventListener(
+        "click",
+        function() {
+            startBillingCheckout("annual");
+        }
+    );
+}
+
+
+if (manageBillingButton) {
+    manageBillingButton.addEventListener(
+        "click",
+        function() {
+            openBillingPortal();
+        }
+    );
 }
 
 
@@ -891,6 +1241,8 @@ function showAssistant() {
 
 function showLogin() {
 
+    resetBillingUI();
+
     assistantCard.classList.add(
         "hidden"
     );
@@ -964,7 +1316,11 @@ async function login() {
 
         showAssistant();
 
-        await maybeResumePendingCheckout();
+        const resumedCheckout =
+            await maybeResumePendingCheckout();
+        if (!resumedCheckout) {
+            await refreshBillingStatusUI();
+        }
 
     } catch (error) {
 
@@ -1812,7 +2168,10 @@ async function restoreSession() {
         && Date.now() < (existingExpiresAt - 60 * 1000)
     ) {
         showAssistant();
-        await maybeResumePendingCheckout();
+        const resumedCheckout = await maybeResumePendingCheckout();
+        if (!resumedCheckout) {
+            await refreshBillingStatusUI();
+        }
         return;
     }
 
@@ -1834,7 +2193,10 @@ async function restoreSession() {
     if (ok) {
 
         showAssistant();
-        await maybeResumePendingCheckout();
+        const resumedCheckout = await maybeResumePendingCheckout();
+        if (!resumedCheckout) {
+            await refreshBillingStatusUI();
+        }
 
     } else {
 
@@ -2043,8 +2405,12 @@ async function handleGoogleSignInCallback() {
 
         loginStatus.textContent = "";
         showAssistant();
+        let resumedCheckout = false;
         if (typeof maybeResumePendingCheckout === "function") {
-            await maybeResumePendingCheckout();
+            resumedCheckout = await maybeResumePendingCheckout();
+        }
+        if (!resumedCheckout && typeof refreshBillingStatusUI === "function") {
+            await refreshBillingStatusUI();
         }
         return true;
     } catch (error) {
